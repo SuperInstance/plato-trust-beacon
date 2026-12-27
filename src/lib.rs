@@ -326,6 +326,9 @@ impl FluxTrustLevel {
     }
 }
 
+/// Scores are kept in `f32`; a score this close below a boundary counts as on it.
+const ROUNDING: f64 = 1e-7;
+
 /// Adapter that converts flux-trust operations into beacon events.
 /// Usage: FluxTrustAdapter::wrap(beacon).set(agent_id, score)
 pub struct FluxTrustAdapter<'a> {
@@ -383,7 +386,7 @@ impl<'a> FluxTrustAdapter<'a> {
     /// `Unknown` when there are too few reports.
     pub fn level_of(&self, agent: u32) -> FluxTrustLevel {
         match self.beacon.known_consensus(&format!("agent-{}", agent)) {
-            Some(score) => FluxTrustLevel::from_score(f64::from(score)),
+            Some(score) => FluxTrustLevel::from_score(f64::from(score) + ROUNDING),
             None => FluxTrustLevel::Unknown,
         }
     }
@@ -392,7 +395,7 @@ impl<'a> FluxTrustAdapter<'a> {
     pub fn is_trusted(&self, agent: u32, threshold: f64) -> bool {
         self.beacon
             .known_consensus(&format!("agent-{}", agent))
-            .is_some_and(|score| f64::from(score) >= f64::from(threshold as f32))
+            .is_some_and(|score| f64::from(score) + ROUNDING >= threshold)
     }
 
     /// Like flux-trust's TrustTable::revoke(agent): the same as `set(agent, 0.0)`.

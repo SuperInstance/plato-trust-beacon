@@ -65,3 +65,20 @@ fn propagating_twice_does_not_count_twice() {
     b.propagate_from(&a);
     assert_eq!(b.event_count("t"), 1);
 }
+
+/// Rounding to f32 must not put a score that was set just below its level.
+#[test]
+fn a_set_score_keeps_its_level_and_meets_itself() {
+    for hundredths in 0..=100 {
+        let score = f64::from(hundredths) / 100.0;
+        let mut beacon = TrustBeacon::new();
+        let mut trust = FluxTrustAdapter::wrap(&mut beacon, "me");
+        assert!(trust.set(1, score));
+        assert!(trust.is_trusted(1, score), "{score}");
+        assert_eq!(
+            trust.level_of(1),
+            FluxTrustLevel::from_score(score),
+            "{score}"
+        );
+    }
+}
