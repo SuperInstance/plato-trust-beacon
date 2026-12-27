@@ -2,16 +2,16 @@
 //!
 //! Ships emit trust events (signals about other ships' reliability).
 //! Observers collect these events and build consensus about trust levels.
-//! Matches plato-ship-protocol::BeaconLayer trait.
+//! Modelled on the plato-ship-protocol::BeaconLayer trait.
 //!
 //! Sprint 3 Task S3-5: trust event propagation across the fleet.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 // ── Beacon Trait ─────────────────────────────────────────
 
 /// Beacon layer: trust event emission and consensus.
-/// Matches plato-ship-protocol::BeaconLayer exactly.
+/// Modelled on plato-ship-protocol::BeaconLayer.
 pub trait BeaconLayer {
     fn emit_event(&mut self, event: &str, target: &str, strength: f32) -> bool;
     fn observe_events(&self, target: &str) -> Vec<TrustEvent>;
@@ -32,15 +32,21 @@ pub struct TrustEvent {
 }
 
 impl TrustEvent {
+    /// The strength is limited to -1.0..=1.0. A NaN strength is kept out of
+    /// every score: the event is marked as decayed.
     pub fn new(emitter: &str, target: &str, event_type: &str, strength: f32) -> Self {
         Self {
             event_type: event_type.to_string(),
             emitter: emitter.to_string(),
             target: target.to_string(),
-            strength: strength.clamp(-1.0, 1.0),
+            strength: if strength.is_nan() {
+                0.0
+            } else {
+                strength.clamp(-1.0, 1.0)
+            },
             timestamp: nanos_now(),
             generation: 0,
-            decayed: false,
+            decayed: strength.is_nan(),
         }
     }
 
@@ -65,9 +71,12 @@ impl TrustEvent {
     }
 
     /// Apply exponential decay. factor=0.9 means 10% reduction per generation.
+    /// The factor is limited to 0.0..=1.0; a NaN factor changes no strength.
     pub fn decay(&mut self, factor: f32) {
-        self.generation += 1;
-        self.strength *= factor;
+        self.generation = self.generation.saturating_add(1);
+        if !factor.is_nan() {
+            self.strength *= factor.clamp(0.0, 1.0);
+        }
         if self.strength.abs() < 0.05 {
             self.decayed = true;
         }
@@ -110,19 +119,24 @@ impl TrustBeacon {
         }
     }
 
+    /// Limited to 0.0..=1.0. NaN keeps the current factor.
     pub fn with_decay_factor(mut self, f: f32) -> Self {
-        self.decay_factor = f;
+        if !f.is_nan() {
+            self.decay_factor = f.clamp(0.0, 1.0);
+        }
         self
     }
 
+    /// Reports needed before there is a score. At least 1.
     pub fn with_consensus_threshold(mut self, t: usize) -> Self {
-        self.consensus_threshold = t;
+        self.consensus_threshold = t.max(1);
         self
     }
 
-    /// Emit a trust event with explicit strength
+    /// Emit a trust event with explicit strength. Returns false, storing
+    /// nothing, when the strength is not finite or the beacon is full.
     pub fn emit(&mut self, emitter: &str, target: &str, event_type: &str, strength: f32) -> bool {
-        if self.events.len() >= self.max_events {
+        if !strength.is_finite() || self.events.len() >= self.max_events {
             return false;
         }
         let event = TrustEvent::new(emitter, target, event_type, strength);
@@ -139,16 +153,27 @@ impl TrustBeacon {
             .collect()
     }
 
-    /// Compute consensus trust for a target (average of observed strengths)
+    /// Trust score for a target: the average strength mapped from [-1,1] to
+    /// [0,1]. Returns 0.5 when there are too few reports to know; use
+    /// [`TrustBeacon::known_consensus`] to tell that apart from a real 0.5.
     pub fn compute_consensus(&self, target: &str) -> f32 {
-        let observed: Vec<&TrustEvent> = self.observe(target);
-        if observed.len() < self.consensus_threshold {
-            return 0.5; // no consensus → neutral
+        self.known_consensus(target).unwrap_or(0.5)
+    }
+
+    /// Trust score for a target, or `None` when there are too few reports.
+    pub fn known_consensus(&self, target: &str) -> Option<f32> {
+        let mut count = 0usize;
+        let mut sum = 0.0f64;
+        for e in self.observe(target) {
+            if e.strength.is_finite() {
+                count += 1;
+                sum += f64::from(e.strength.clamp(-1.0, 1.0));
+            }
         }
-        let sum: f32 = observed.iter().map(|e| e.strength).sum();
-        let avg = sum / observed.len() as f32;
-        // Clamp to 0.0-1.0
-        (avg + 1.0) / 2.0 // map [-1,1] → [0,1]
+        if count < self.consensus_threshold {
+            return None;
+        }
+        Some(((sum / count as f64 + 1.0) / 2.0) as f32)
     }
 
     /// Decay all events by one generation
@@ -190,11 +215,12 @@ impl TrustBeacon {
         }
     }
 
-    /// Emit multiple events (batch)
+    /// Emit multiple events (batch). Returns how many were stored: events with
+    /// a non-finite strength, and events past capacity, are not.
     pub fn emit_batch(&mut self, events: Vec<TrustEvent>) -> usize {
         let mut count = 0;
         for event in events {
-            if self.events.len() < self.max_events {
+            if event.strength.is_finite() && self.events.len() < self.max_events {
                 self.events.push(event);
                 self.total_emitted += 1;
                 count += 1;
@@ -203,10 +229,24 @@ impl TrustBeacon {
         count
     }
 
-    /// Propagate: emit events from one beacon into another (for multi-ship)
+    /// Copy the events of another beacon that are not already here (same
+    /// emitter, target, type and time), so repeating this adds no weight.
     pub fn propagate_from(&mut self, other: &TrustBeacon) -> usize {
-        let events: Vec<TrustEvent> = other.events.to_vec();
-        self.emit_batch(events)
+        fn key(e: &TrustEvent) -> (&str, &str, &str, u64) {
+            (&e.emitter, &e.target, &e.event_type, e.timestamp)
+        }
+        let mut held = HashMap::new();
+        for e in &self.events {
+            *held.entry(key(e)).or_insert(0usize) += 1;
+        }
+        let mut new = Vec::new();
+        for e in &other.events {
+            match held.get_mut(&key(e)) {
+                Some(n) if *n > 0 => *n -= 1,
+                _ => new.push(e.clone()),
+            }
+        }
+        self.emit_batch(new)
     }
 }
 
@@ -262,7 +302,7 @@ pub enum FluxTrustLevel {
 
 impl FluxTrustLevel {
     pub fn from_score(score: f64) -> Self {
-        if score < 0.2 {
+        if score.is_nan() || score < 0.2 {
             FluxTrustLevel::Unknown
         } else if score < 0.4 {
             FluxTrustLevel::Suspicious
@@ -301,49 +341,69 @@ impl<'a> FluxTrustAdapter<'a> {
         }
     }
 
-    /// Equivalent to flux-trust's TrustTable::set(agent, score)
-    pub fn set(&mut self, agent: u32, score: f64) {
+    /// Like flux-trust's TrustTable::set(agent, score): replaces every report
+    /// about the agent, from any emitter, so that its score is `score`.
+    /// Returns false, changing nothing, when the score is not in 0.0..=1.0 or
+    /// there is no room.
+    pub fn set(&mut self, agent: u32, score: f64) -> bool {
+        if !(0.0..=1.0).contains(&score) {
+            return false;
+        }
         let target = format!("agent-{}", agent);
-        let current = self.beacon.compute_consensus(&target) as f64;
-        let delta = score - current;
-        let event_type = if delta > 0.0 { "boost" } else { "reduce" };
-        self.beacon
-            .emit(&self.identity, &target, event_type, delta.abs() as f32);
+        let needed = self.beacon.consensus_threshold;
+        let others = self.beacon.events.len() - self.beacon.event_count(&target);
+        if needed > self.beacon.max_events.saturating_sub(others) {
+            return false;
+        }
+        self.beacon.prune_target(&target);
+        let strength = (2.0 * score - 1.0) as f32;
+        (0..needed).all(|_| self.beacon.emit(&self.identity, &target, "set", strength))
     }
 
-    /// Equivalent to flux-trust's TrustTable::update(agent, evidence, weight)
-    pub fn update(&mut self, agent: u32, evidence: f64, weight: f64) {
+    /// Like flux-trust's TrustTable::update(agent, evidence, weight). Evidence
+    /// 1.0 is a full success, 0.0 a full failure, 0.5 neutral. Both values must
+    /// be in 0.0..=1.0, otherwise nothing is stored and this returns false.
+    pub fn update(&mut self, agent: u32, evidence: f64, weight: f64) -> bool {
+        if !(0.0..=1.0).contains(&evidence) || !(0.0..=1.0).contains(&weight) {
+            return false;
+        }
         let target = format!("agent-{}", agent);
         let event_type = if evidence > 0.5 { "success" } else { "failure" };
+        let strength = ((2.0 * evidence - 1.0) * weight) as f32;
         self.beacon
-            .emit(&self.identity, &target, event_type, weight as f32);
+            .emit(&self.identity, &target, event_type, strength)
     }
 
-    /// Equivalent to flux-trust's TrustTable::get(agent)
+    /// The agent's score, or 0.5 when there are too few reports to know.
     pub fn get(&self, agent: u32) -> f64 {
         let target = format!("agent-{}", agent);
         self.beacon.compute_consensus(&target) as f64
     }
 
-    /// Equivalent to flux-trust's TrustTable::level_of(agent)
+    /// `Unknown` when there are too few reports.
     pub fn level_of(&self, agent: u32) -> FluxTrustLevel {
-        FluxTrustLevel::from_score(self.get(agent))
+        match self.beacon.known_consensus(&format!("agent-{}", agent)) {
+            Some(score) => FluxTrustLevel::from_score(f64::from(score)),
+            None => FluxTrustLevel::Unknown,
+        }
     }
 
-    /// Equivalent to flux-trust's TrustTable::is_trusted(agent, threshold)
+    /// False when there are too few reports, whatever the threshold.
     pub fn is_trusted(&self, agent: u32, threshold: f64) -> bool {
-        self.get(agent) >= threshold
+        self.beacon
+            .known_consensus(&format!("agent-{}", agent))
+            .is_some_and(|score| f64::from(score) >= f64::from(threshold as f32))
     }
 
-    /// Equivalent to flux-trust's TrustTable::revoke(agent)
-    pub fn revoke(&mut self, agent: u32) {
-        let target = format!("agent-{}", agent);
-        self.beacon.emit(&self.identity, &target, "corruption", 1.0);
+    /// Like flux-trust's TrustTable::revoke(agent): the same as `set(agent, 0.0)`.
+    /// Returns false when there is no room to record it.
+    pub fn revoke(&mut self, agent: u32) -> bool {
+        self.set(agent, 0.0)
     }
 
-    /// Equivalent to flux-trust's TrustTable::restore(agent, score)
-    pub fn restore(&mut self, agent: u32, score: f64) {
-        self.set(agent, score);
+    /// Like flux-trust's TrustTable::restore(agent, score): the same as `set`.
+    pub fn restore(&mut self, agent: u32, score: f64) -> bool {
+        self.set(agent, score)
     }
 
     /// Equivalent to flux-trust's TrustTable::decay_all(now)
