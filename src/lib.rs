@@ -1,11 +1,5 @@
-//! plato-trust-beacon — BeaconLayer for trust event emission and observation
-//!
-//! Ships emit trust events (signals about other ships' reliability).
-//! Observers collect these events and build consensus about trust levels.
-//! Matches plato-ship-protocol::BeaconLayer trait.
-//!
-//! Sprint 3 Task S3-5: trust event propagation across the fleet.
-
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 use std::collections::HashSet;
 
 // ── Beacon Trait ─────────────────────────────────────────
@@ -301,52 +295,62 @@ impl<'a> FluxTrustAdapter<'a> {
         }
     }
 
-    /// Equivalent to flux-trust's TrustTable::set(agent, score)
+    /// Approximate flux-trust's TrustTable::set(agent, score): emits one
+    /// signed event moving consensus toward the score (see README).
     pub fn set(&mut self, agent: u32, score: f64) {
         let target = format!("agent-{}", agent);
         let current = self.beacon.compute_consensus(&target) as f64;
-        let delta = score - current;
+        // Signed distance on the strength scale: consensus (avg+1)/2, so a
+        // score s corresponds to mean strength 2s-1. One event moves the
+        // mean toward the target; it does not set it exactly.
+        let delta = (2.0 * score.clamp(0.0, 1.0) - 1.0) - (2.0 * current - 1.0);
         let event_type = if delta > 0.0 { "boost" } else { "reduce" };
         self.beacon
-            .emit(&self.identity, &target, event_type, delta.abs() as f32);
+            .emit(&self.identity, &target, event_type, delta as f32);
     }
 
-    /// Equivalent to flux-trust's TrustTable::update(agent, evidence, weight)
+    /// Approximate flux-trust's TrustTable::update(agent, evidence, weight).
     pub fn update(&mut self, agent: u32, evidence: f64, weight: f64) {
         let target = format!("agent-{}", agent);
-        let event_type = if evidence > 0.5 { "success" } else { "failure" };
+        let (event_type, strength) = if evidence > 0.5 {
+            ("success", weight as f32)
+        } else {
+            ("failure", -(weight as f32))
+        };
         self.beacon
-            .emit(&self.identity, &target, event_type, weight as f32);
+            .emit(&self.identity, &target, event_type, strength);
     }
 
-    /// Equivalent to flux-trust's TrustTable::get(agent)
+    /// Read consensus as a score in [0, 1] (0.5 below threshold).
     pub fn get(&self, agent: u32) -> f64 {
         let target = format!("agent-{}", agent);
         self.beacon.compute_consensus(&target) as f64
     }
 
-    /// Equivalent to flux-trust's TrustTable::level_of(agent)
+    /// Trust level of the current consensus.
     pub fn level_of(&self, agent: u32) -> FluxTrustLevel {
         FluxTrustLevel::from_score(self.get(agent))
     }
 
-    /// Equivalent to flux-trust's TrustTable::is_trusted(agent, threshold)
+    /// Whether consensus meets the threshold.
     pub fn is_trusted(&self, agent: u32, threshold: f64) -> bool {
         self.get(agent) >= threshold
     }
 
-    /// Equivalent to flux-trust's TrustTable::revoke(agent)
+    /// Emit a maximally negative event. Unlike flux-trust revocation this
+    /// is not permanent: later positive events can outweigh it.
     pub fn revoke(&mut self, agent: u32) {
         let target = format!("agent-{}", agent);
-        self.beacon.emit(&self.identity, &target, "corruption", 1.0);
+        self.beacon
+            .emit(&self.identity, &target, "corruption", -1.0);
     }
 
-    /// Equivalent to flux-trust's TrustTable::restore(agent, score)
+    /// Approximate restore via `set`.
     pub fn restore(&mut self, agent: u32, score: f64) {
         self.set(agent, score);
     }
 
-    /// Equivalent to flux-trust's TrustTable::decay_all(now)
+    /// Decay all beacon events one generation.
     pub fn decay_all(&mut self) {
         self.beacon.decay_all();
     }
