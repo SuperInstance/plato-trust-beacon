@@ -1,3 +1,5 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
 //! plato-trust-beacon — BeaconLayer for trust event emission and observation
 //!
 //! Ships emit trust events (signals about other ships' reliability).
