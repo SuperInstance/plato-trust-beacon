@@ -1,11 +1,11 @@
 [package]
-repository = "https://github.com/SuperInstance/plato-trust-beacon"
-keywords = ["trust", "consensus", "plato", "events"]
-categories = ["algorithms"]
-license = "MIT"
-readme = "README.md"
-documentation = "https://docs.rs/plato-trust-beacon"
 name = "plato-trust-beacon"
-version = "0.1.1"
+version = "0.2.0"
+license = "MIT"
+repository = "https://github.com/SuperInstance/plato-trust-beacon"
 edition = "2021"
 description = "BeaconLayer adapter — trust event emission, observation, and consensus"
+keywords = ["trust", "consensus", "plato", "events"]
+categories = ["algorithms"]
+readme = "README.md"
+documentation = "https://docs.rs/plato-trust-beacon"
