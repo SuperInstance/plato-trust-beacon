@@ -30,6 +30,10 @@ assert!((score - 0.65).abs() < 1e-6); // the mean, 0.3, moved onto that scale
 assert_eq!(beacon.observe("relay-7")[2].emitter, "cy");
 ```
 
+To need a different number of reports, start with
+`TrustBeacon::new().with_consensus_threshold(2)`. `event_count(target)` gives how many
+reports there are, as a `usize`.
+
 Use `known_consensus`, not `compute_consensus`, when "not enough reports" must not look
 like a neutral score. `cargo run --example three_reporters` adds decay and a shared log.
 
