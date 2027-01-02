@@ -3,14 +3,35 @@
 Trust as signed events: emitters publish observations about a target
 ("success", "failure", …) with a strength in $\[-1, 1]$, events decay
 geometrically when told to, and a target's consensus is the mean of its
-surviving event strengths, rescaled to $\[0,1]$. This crate previously
-shipped with no README at all; this document is the first statement of
-its conventions.
+surviving event strengths, rescaled to $\[0,1]$.
 
 ```toml
 [dependencies]
 plato-trust-beacon = "0.2.0"
 ```
+
+## Quick start
+
+```rust
+use plato_trust_beacon::TrustBeacon;
+
+let mut beacon = TrustBeacon::new();
+
+// who reports, about whom, what kind, how strong: -1.0 (bad) to 1.0 (good)
+beacon.emit("ann", "relay-7", "success", 0.8);
+beacon.emit("bob", "relay-7", "success", 0.6);
+assert_eq!(beacon.known_consensus("relay-7"), None); // fewer than 3 reports
+
+beacon.emit("cy", "relay-7", "failure", -0.5);
+let score = beacon.known_consensus("relay-7").unwrap(); // 0.0 to 1.0, 0.5 is neutral
+assert!((score - 0.65).abs() < 1e-6); // the mean, 0.3, moved onto that scale
+
+// Who said what is still there.
+assert_eq!(beacon.observe("relay-7")[2].emitter, "cy");
+```
+
+Use `known_consensus`, not `compute_consensus`, when "not enough reports" must not look
+like a neutral score. `cargo run --example three_reporters` adds decay and a shared log.
 
 ## Why it exists
 
@@ -123,7 +144,7 @@ table.
 Three successes (+0.8 each) meet the threshold of 3:
 consensus $= (0.8+1)/2 = 0.9$. Two events would read 0.5.
 
-```text
+```rust
 use plato_trust_beacon::TrustBeacon;
 
 let mut beacon = TrustBeacon::new();
